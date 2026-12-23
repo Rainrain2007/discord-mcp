@@ -23,6 +23,7 @@ function channelView(channel, ctx) {
     parent_id: channel.parent_id == null ? null : String(channel.parent_id),
     position: channel.position ?? null,
     topic: channel.topic == null ? null : ctx.safeText(channel.topic),
+    available_tags: channel.available_tags ?? [], applied_tags: channel.applied_tags ?? [],
     last_message_id: channel.last_message_id == null ? null : String(channel.last_message_id),
     last_pin_timestamp: channel.last_pin_timestamp ?? null,
     ...(channel.thread_metadata ? threadTimes(channel) : {}),
@@ -215,11 +216,6 @@ function pinMessageView(pin, guildId, ctx) {
   const normalized = ctx.normalizeMessage(message, guildId);
   return {
     ...normalized,
-    attachments: (message.attachments ?? []).map(item => ({
-      filename: ctx.safeText(item.filename),
-      content_type: item.content_type ?? null,
-      size: item.size ?? null,
-    })),
     pinned_at: pin?.pinned_at ?? null,
   };
 }

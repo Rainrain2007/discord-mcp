@@ -44,12 +44,47 @@ export const tools = [
     limit: int(1, 50), pages: int(1, 4), before: { ...str, description: 'ISO timestamp of the oldest pin already read.' },
   }, ['guild_id', 'channel_id']),
   tool('discord_get_attachments', 'Read supported attachments from specific messages in a server channel or thread. Read-only.', {
+    include_links: {type:'boolean',description:'Include expiring links. Treat as sensitive.'},
+    parse: {type:'boolean',description:'Optional PDF or Office text preview via isolated Python.'},
+    max_file_bytes: int(1,393216),
     ...discordChannel,
     message_ids: { ...strings, minItems: 1, maxItems: 5, description: 'Numeric IDs of the source messages.' },
     metadata_only: { type: 'boolean', description: 'Return metadata and source links without downloading file content.' },
   }, ['guild_id', 'channel_id', 'message_ids']),
   tool('discord_research_summary', 'Group source messages as self-reports, speculation, or other reported claims. Includes message links and observed Discord metadata. Read-only.', discordResearchQuery, ['guild_id', 'keywords']),
 ];
+
+const choice = (...values) => ({ type: 'string', enum: values });
+const list = (items, maxItems) => ({ type:'array', items, minItems:1, maxItems });
+const obj = (properties, required = []) => ({type:'object', properties, required, additionalProperties:false});
+const view = { mode: choice('compact','standard','full'), fields: list(str, 40) };
+const paging = { ...view, offset: int(0,100000), limit: int(1,100), max_bytes: int(1024,1048576) };
+const context = { context: int(0,25), depth: int(0,8) };
+const query = {
+  scopes: list(obj({guild_id:str, channel_ids:list(str,10)}, ['guild_id']), 10),
+  keywords: list(str, 10), all: list(str,10), exclude: list(str,10), phrase:str,
+  ranges: list(obj({after:str, before:str}), 8), author_ids:list(str,25), attachment_types:list(str,15),
+  sort: choice('newest','oldest','heat','relevance'), pages: int(1,50), seconds:int(1,120),
+};
+const job = { task_id:str };
+const requiredSearch = ['scopes','keywords'];
+for (const t of tools) {
+  if (['discord_search_messages','discord_get_messages','discord_get_message_context','discord_get_pinned_messages','discord_search_batch'].includes(t.name))
+    Object.assign(t.inputSchema.properties, view);
+}
+tools.push(
+  tool('discord_batch_get', 'Resolve Discord guild/channel/message URLs or message IDs with guild_id and channel_id. Merge context windows, follow replies up to depth, and deduplicate sources.', { ...discordChannel, targets:list(str,25), ...context, ...paging }, ['targets']),
+  tool('discord_discussion', 'Read up to pages of channel/thread history oldest first. Optional reply_to selects direct replies within these pages. Use next_before after exhausting next_offset.', { ...discordChannel, pages:int(1,10), before:str, reply_to:str, ...paging }, ['guild_id','channel_id']),
+  tool('discord_deep_research', 'Search scopes (channel_ids includes threads). keywords OR; all AND; exclude NOT; phrase literal. Multiple ISO ranges. Bounded sample; inspect coverage. context/depth expands top hits.', { ...query, ...context, expand:int(1,10), concurrency:int(1,3), ...paging }, requiredSearch),
+  tool('discord_research_start', 'Start a persistent scoped search. Poll status; continue from saved pages. Needs private state directory.', { ...query, max_results:int(1,1000), ...context }, requiredSearch),
+  tool('discord_research_continue', 'Resume the next bounded tranche of a paused or interrupted task. retry requeues failed scopes. Raise max_results to resume a result-limited page.', { ...job, retry:{type:'boolean'}, pages:int(1,50), seconds:int(1,120), max_results:int(1,1000) }, ['task_id']),
+  tool('discord_research_cancel', 'Stop a task at the next checkpoint. Existing evidence is retained.', job, ['task_id']),
+  tool('discord_research_status', 'Inspect own research progress and coverage, or list recent tasks.', job),
+  tool('discord_research_results', 'Return a page of current evidence with citations. Unavailable sources are withheld. Offset counts candidates checked.', { ...job, ...paging }, ['task_id']),
+  tool('discord_index_sync', 'Refresh bounded channel history; pass after or before as message IDs. No guild-wide crawl.', { ...discordChannel, after:str, before:str, pages:int(1,10) }, ['guild_id','channel_id']),
+  tool('discord_index_search', 'Search locally indexed text in one channel and recheck matching evidence against its source.', { ...discordChannel, query:str, ...paging }, ['guild_id','channel_id','query']),
+  tool('discord_index_status', 'Inspect local index coverage and update time for the current identity.', {}),
+);
 
 export function formatExperimentalToolResult(name, value) {
   if (name !== 'discord_get_attachments') return null;
@@ -58,6 +93,8 @@ export function formatExperimentalToolResult(name, value) {
     if (!data_base64) return item;
     if (item.content_type.startsWith('image/')) {
       media.push({ type: 'image', mimeType: item.content_type, data: data_base64 });
+    } else if (item.content_type.startsWith('audio/')) {
+      media.push({ type: 'audio', mimeType: item.content_type, data: data_base64 });
     } else {
       media.push({
         type: 'resource',

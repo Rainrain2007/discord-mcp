@@ -20,9 +20,13 @@ function safeText(value) {
     .slice(0, 8000);
 }
 
-function normalizeMessage(m, guildId = null) {
+export function normalizeMessage(m, guildId = null, depth = 0) {
   const channelId = String(m.channel_id ?? "");
   const messageId = String(m.id ?? "");
+  guildId ??= m.guild_id;
+  const ref = m.message_reference ?? null;
+  const nested = m.referenced_message;
+  const status = nested ? 'included' : !ref ? 'none' : nested === null ? 'deleted_or_unavailable' : 'unresolved';
   return {
     id: messageId,
     channel_id: channelId,
@@ -31,7 +35,13 @@ function normalizeMessage(m, guildId = null) {
     content: safeText(m.content),
     timestamp: m.timestamp ?? null,
     edited_timestamp: m.edited_timestamp ?? null,
-    attachments: (m.attachments ?? []).map(x => ({ filename: x.filename, url: x.url, content_type: x.content_type ?? null, size: x.size ?? null })),
+    type: m.type ?? null, pinned: Boolean(m.pinned),
+    attachments: (m.attachments ?? []).map(x => ({ ...x, filename: safeText(x.filename), message_id: messageId, content_type: x.content_type ?? null, size: x.size ?? null })),
+    message_reference: ref, reference_status: nested && depth >= 2 ? 'depth_limit' : status,
+    referenced_message: nested && depth < 2 ? normalizeMessage(nested, nested.guild_id ?? ref?.guild_id ?? guildId, depth+1) : null,
+    embeds: m.embeds ?? [], reactions: m.reactions ?? [], stickers: m.sticker_items ?? m.stickers ?? [],
+    mentions: (m.mentions ?? []).map(({id, username, global_name, bot}) => ({id, username, global_name, bot})),
+    mention_roles: m.mention_roles ?? [], mention_channels: m.mention_channels ?? [],
     thread_id: m.thread?.id ?? (m.thread_id ? String(m.thread_id) : null),
     message_url: guildId && channelId && messageId ? `https://discord.com/channels/${guildId}/${channelId}/${messageId}` : null,
   };
@@ -64,7 +74,9 @@ function requireToken(env) {
   return token.trim();
 }
 
+let resumeAt = 0;
 async function api(path, env, params = {}) {
+  if (typeof env.get === 'function') return env.get(path, params);
   const token = requireToken(env);
   const url = new URL(`${API}${path}`);
   for (const [key, value] of Object.entries(params)) {
@@ -73,9 +85,13 @@ async function api(path, env, params = {}) {
     }
   }
   for (let attempt = 0; attempt < 3; attempt += 1) {
+    while (resumeAt > Date.now()) {
+      if (resumeAt - Date.now() > 10000) throw Object.assign(Error('rate_limited'), {status:429});
+      await new Promise(resolve => setTimeout(resolve, resumeAt - Date.now()));
+    }
     let response;
     try {
-      response = await fetch(url, { method: "GET", headers: { authorization: token, accept: "application/json", "user-agent": "SocialResearch/0.1 (read-only MCP)" }, redirect: "manual" });
+      response = await fetch(url, { method: "GET", headers: { authorization: token, accept: "application/json", "user-agent": "SocialResearch/0.1 (read-only MCP)" }, redirect: "manual", signal: AbortSignal.timeout(15000) });
     } catch (error) {
       const detail = String(error?.message || "network error").split(token).join("[redacted token]");
       throw new Error(`Discord request failed: ${safeText(detail)}`);
@@ -83,14 +99,17 @@ async function api(path, env, params = {}) {
     if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
       throw new Error("Discord returned an unexpected redirect. The request was not forwarded.");
     }
-    if (response.status === 429 && attempt < 2) {
+    if ([502,503,504].includes(response.status) && attempt < 2) {
+      await response.body?.cancel();
+      await new Promise(resolve => setTimeout(resolve, 500 * (2 ** attempt)));
+      continue;
+    }
+    if (response.status === 429) {
       let body = {};
       try { body = await response.clone().json(); } catch {}
       const seconds = Number(response.headers.get("retry-after") ?? body.retry_after ?? 1);
-      if (Number.isFinite(seconds) && seconds >= 0 && seconds <= 10) {
-        await new Promise(resolve => setTimeout(resolve, seconds * 1000));
-        continue;
-      }
+      resumeAt = Math.max(resumeAt, Date.now() + (Number.isFinite(seconds) && seconds >= 0 ? Math.ceil(seconds*1000) : 1000));
+      if (attempt < 2 && seconds <= 10) { await response.body?.cancel(); continue; }
     }
     if (response.status === 202 && path.includes("/messages/search")) {
       if (attempt === 2) {
@@ -106,6 +125,10 @@ async function api(path, env, params = {}) {
         ? ` Retry after ${retry} seconds.` : "";
       throw Object.assign(new Error(label + retryHint), { status: response.status });
     }
+    if (response.headers.get('x-ratelimit-remaining') === '0') {
+      const seconds = Number(response.headers.get('x-ratelimit-reset-after'));
+      if (Number.isFinite(seconds)) resumeAt = Math.max(resumeAt, Date.now() + Math.ceil(seconds*1000));
+    }
     try { return await response.json(); } catch { throw new Error("Discord returned an invalid JSON response."); }
   }
   throw new Error("Discord request retry limit reached.");
@@ -113,7 +136,7 @@ async function api(path, env, params = {}) {
 
 function flattenSearch(data) {
   const seen = new Set();
-  return (data.messages ?? []).map(group => Array.isArray(group) ? group[0] : group).filter(m => {
+  return (data.messages ?? []).map(group => Array.isArray(group) ? group.find(m => m.hit) ?? group[0] : group).filter(m => {
     if (!m?.id || seen.has(String(m.id))) return false;
     seen.add(String(m.id));
     return true;
@@ -128,7 +151,7 @@ export async function discordListGuilds(args = {}, env = {}) {
   for (let page = 0; page < pages; page += 1) {
     const batch = await api("/users/@me/guilds", env, { limit: pageSize, before });
     guilds.push(...batch);
-    if (batch.length < pageSize) break;
+    if (batch.length < pageSize) { before = null; break; }
     before = batch.at(-1)?.id;
   }
   return { guilds: guilds.map(g => ({ id: String(g.id), name: g.name, owner: Boolean(g.owner), permissions: g.permissions ?? null, icon: g.icon ? `https://cdn.discordapp.com/icons/${g.id}/${g.icon}.png` : null })), count: guilds.length, next_cursor: guilds.length >= pageSize ? before : null, source: "discord_api", fetched_at: new Date().toISOString() };
@@ -137,7 +160,7 @@ export async function discordListGuilds(args = {}, env = {}) {
 export async function discordListChannels(args = {}, env = {}) {
   const guildId = validateId(args.guild_id, "guild_id");
   const channels = await api(`/guilds/${guildId}/channels`, env);
-  return { guild_id: guildId, channels: channels.map(c => ({ id: String(c.id), guild_id: String(c.guild_id ?? guildId), name: c.name, type: c.type, parent_id: c.parent_id ? String(c.parent_id) : null, topic: safeText(c.topic), position: c.position ?? null, thread_metadata: c.thread_metadata ?? null })), count: channels.length, source: "discord_api", fetched_at: new Date().toISOString() };
+  return { guild_id: guildId, channels: channels.map(c => ({ id: String(c.id), guild_id: String(c.guild_id ?? guildId), name: c.name, type: c.type, parent_id: c.parent_id ? String(c.parent_id) : null, topic: safeText(c.topic), position: c.position ?? null, thread_metadata: c.thread_metadata ?? null, available_tags: c.available_tags ?? [], applied_tags: c.applied_tags ?? [] })), count: channels.length, source: "discord_api", fetched_at: new Date().toISOString() };
 }
 
 export async function discordSearchMessages(args = {}, env = {}) {
@@ -159,7 +182,21 @@ export async function discordSearchMessages(args = {}, env = {}) {
     const time = Date.parse(m.timestamp || "");
     return (!afterTime || time >= afterTime) && (!beforeTime || time <= beforeTime);
   });
-  return { messages, total_results: Number(data.total_results ?? messages.length), returned: messages.length, offset, next_offset: offset + messages.length < Number(data.total_results ?? 0) ? offset + messages.length : null, source: "discord_api", fetched_at: new Date().toISOString() };
+  const consumed = data.messages?.length ?? 0;
+  const next = offset + consumed;
+  return { messages, total_results: Number(data.total_results ?? messages.length), returned: messages.length, offset, next_offset: consumed && next < Number(data.total_results ?? 0) && next <= 10000 ? next : null, source: "discord_api", fetched_at: new Date().toISOString() };
+}
+
+async function checkedMessages(guildId, channelId, params, env) {
+  const channel = await api(`/channels/${channelId}`, env);
+  if (channel?.guild_id !== guildId || channel.id !== channelId) throw Error('channel_mismatch');
+  const rows = await api(`/channels/${channelId}/messages`, env, params);
+  return rows.map(m => {
+    if (m.channel_id !== channelId || (m.guild_id && m.guild_id !== guildId)) throw Error('message_mismatch');
+    const result = normalizeMessage(m, guildId);
+    if ([10, 11, 12].includes(channel.type)) result.thread_id = channelId;
+    return result;
+  });
 }
 
 export async function discordGetMessages(args = {}, env = {}) {
@@ -169,8 +206,7 @@ export async function discordGetMessages(args = {}, env = {}) {
   const params = { limit: take };
   for (const key of ["before", "after", "around"]) if (args[key]) params[key] = validateId(args[key], key);
   if (Object.keys(params).filter(k => k !== "limit").length > 1) throw new Error("Use only one of before, after, or around");
-  const raw = await api(`/channels/${channelId}/messages`, env, params);
-  const messages = raw.map(m => normalizeMessage(m, m.guild_id ?? guildId));
+  const messages = await checkedMessages(guildId, channelId, params, env);
   return { channel_id: channelId, messages, returned: messages.length, next_cursor: messages.length === take ? messages.at(-1)?.id ?? null : null, source: "discord_api", fetched_at: new Date().toISOString() };
 }
 
@@ -181,8 +217,7 @@ export async function discordGetMessageContext(args = {}, env = {}) {
   const beforeCount = args.before_count == null ? 5 : Number(args.before_count);
   const afterCount = args.after_count == null ? 5 : Number(args.after_count);
   if (![beforeCount, afterCount].every(n => Number.isInteger(n) && n >= 0 && n <= 25)) throw new Error("before_count and after_count must be integers from 0 to 25");
-  const messages = await api(`/channels/${channelId}/messages`, env, { around: messageId, limit: Math.min(beforeCount + afterCount + 1, 100) });
-  const normalized = messages.map(m => normalizeMessage(m, m.guild_id ?? guildId));
+  const normalized = await checkedMessages(guildId, channelId, { around: messageId, limit: beforeCount + afterCount + 1 }, env);
   return { channel_id: channelId, target_message_id: messageId, found: normalized.some(m => m.id === messageId), messages: normalized, source: "discord_api", fetched_at: new Date().toISOString() };
 }
 
@@ -197,7 +232,7 @@ export async function discordGetDailySummary(args = {}, env = {}) {
   let apiCalls = 0;
   if (channels != null && (!Array.isArray(channels) || channels.some(x => typeof x !== "string"))) throw new Error("channel_ids must be an array of channel IDs");
   if (!channels?.length) {
-    channels = (await discordListChannels({ guild_id: guildId }, env)).channels.filter(c => [0, 5, 10, 11, 12, 15].includes(c.type) && c.type !== 4).map(c => c.id);
+    channels = (await discordListChannels({ guild_id: guildId }, env)).channels.filter(c => [0, 5, 10, 11, 12].includes(c.type)).map(c => c.id);
     apiCalls += 1;
   }
   channels = channels.map(x => validateId(x, "channel_id"));
@@ -207,17 +242,19 @@ export async function discordGetDailySummary(args = {}, env = {}) {
     let before;
     for (let page = 0; page < 10 && messages.length < maxMessages; page += 1) {
       if (apiCalls > 0) await new Promise(resolve => setTimeout(resolve, 500));
-      const raw = await api(`/channels/${channels[ci]}/messages`, env, { limit: 100, before });
-      apiCalls += 1;
+      const raw = await checkedMessages(guildId, channels[ci], { limit: 100, before }, env);
+      apiCalls += 2;
       if (!raw.length) break;
-      const batch = raw.map(m => normalizeMessage(m, guildId)).filter(m => Number.isFinite(Date.parse(m.timestamp || "")) && Date.parse(m.timestamp) >= since);
+      const batch = raw.filter(m => Number.isFinite(Date.parse(m.timestamp || "")) && Date.parse(m.timestamp) >= since);
+      if (batch.length > maxMessages - messages.length) truncated = true;
       messages.push(...batch.slice(0, maxMessages - messages.length));
       before = raw.at(-1)?.id;
       const oldest = Date.parse(raw.at(-1)?.timestamp || "");
       if (raw.length < 100 || !Number.isFinite(oldest) || oldest < since) break;
-      if (messages.length >= maxMessages) { truncated = true; break; }
+      if (messages.length >= maxMessages || page === 9) { truncated = true; break; }
     }
   }
+  if (messages.length >= maxMessages) truncated = true;
   const byChannel = new Map();
   const byAuthor = new Map();
   for (const m of messages) {
@@ -241,8 +278,8 @@ export async function discordGetStatus(env = {}) {
 }
 
 function withResearchTransport(run) {
-  return (args, env) => {
-    const token = requireToken(env);
+  return (args, env, initialOffset = 0) => {
+    const token = typeof env.get === 'function' ? '\u0000' : requireToken(env);
     if (Array.isArray(args?.keywords) && args.keywords.some(keyword => typeof keyword === "string" && keyword.includes(token))) {
       throw new Error("Discord research keywords must not contain the configured credential.");
     }
@@ -251,7 +288,7 @@ function withResearchTransport(run) {
       validateId, limit, normalizeMessage,
       safeText: value => safeText(typeof value === "string" ? value.split(token).join("[redacted token]") : value),
       validDate, asSnowflakeBoundary,
-    });
+    }, initialOffset);
   };
 }
 

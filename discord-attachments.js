@@ -1,3 +1,4 @@
+import { extractDocument } from './documents.js';
 const ID = /^\d{1,24}$/;
 const API_HOSTS = new Set(["cdn.discordapp.com", "media.discordapp.net"]);
 const MAX_MESSAGES = 5;
@@ -5,6 +6,8 @@ const MAX_ATTACHMENTS = 10;
 const MAX_BINARY_BYTES = 384 * 1024; // 512 KiB once base64 encoded.
 const MAX_TEXT_BYTES = 64 * 1024;
 const MAX_OUTPUT_BYTES = 768 * 1024;
+const office = new Set(['wordprocessingml.document','presentationml.presentation','spreadsheetml.sheet'].map(x => `application/vnd.openxmlformats-officedocument.${x}`));
+const textual = mime => /^(text\/(plain|markdown|javascript|x-python|x-c|csv|typescript)|application\/(json|javascript|x-python-code))$/.test(mime);
 
 function validateId(value, label) {
   if (typeof value !== "string" || !ID.test(value)) throw new Error(`${label} must be a Discord numeric ID`);
@@ -85,7 +88,10 @@ function verifyMime(mime, bytes) {
   if (mime === "image/gif") return hasBytes(bytes, [0x47, 0x49, 0x46, 0x38]) && (hasBytes(bytes, [0x37, 0x61], 4) || hasBytes(bytes, [0x39, 0x61], 4));
   if (mime === "image/webp") return hasBytes(bytes, [0x52, 0x49, 0x46, 0x46]) && hasBytes(bytes, [0x57, 0x45, 0x42, 0x50], 8);
   if (mime === "application/pdf") return new TextDecoder("ascii").decode(bytes.subarray(0, 5)) === "%PDF-";
-  if (mime === "text/plain") {
+  if (office.has(mime)) return hasBytes(bytes,[80,75,3,4]);
+  if (mime === 'audio/wav') return hasBytes(bytes,[82,73,70,70]) && hasBytes(bytes,[87,65,86,69],8);
+  if (mime === 'audio/mpeg') return hasBytes(bytes,[73,68,51]) || (bytes[0] === 255 && (bytes[1] & 224) === 224);
+  if (textual(mime)) {
     if (bytes.includes(0)) return false;
     try { new TextDecoder("utf-8", { fatal: true }).decode(bytes); return true; } catch { return false; }
   }
@@ -111,7 +117,7 @@ function outputFits(value) {
   return byteLength(JSON.stringify(value)) <= MAX_OUTPUT_BYTES;
 }
 
-async function downloadAttachment(attachment) {
+async function downloadAttachment(attachment, limit) {
   const url = validateCdnUrl(attachment.url);
   let response;
   try {
@@ -126,16 +132,19 @@ async function downloadAttachment(attachment) {
     return { error: "download_failed" };
   }
   if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) return { error: "redirect_rejected" };
-  if (!response.ok) return { error: "download_failed" };
+  if (!response.ok) return { error: [403,404].includes(response.status) ? 'expired_or_denied' : 'download_failed' };
   const mime = normalizeMime(response.headers.get("content-type"));
-  const maxBytes = mime === "text/plain" ? MAX_TEXT_BYTES : MAX_BINARY_BYTES;
-  if (!["image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf", "text/plain"].includes(mime)) return { error: "unsupported_content_type" };
+  const maxBytes = Math.min(limit, textual(mime) ? MAX_TEXT_BYTES : MAX_BINARY_BYTES);
+  if (!office.has(mime) && !textual(mime) && !["image/png", "image/jpeg", "image/gif", "image/webp", "application/pdf", "audio/mpeg", "audio/wav"].includes(mime)) {
+    await response.body?.cancel();
+    return { error: "unsupported_content_type" };
+  }
   let bytes;
   try { bytes = await readBounded(response, maxBytes); }
   catch { return { error: "download_failed" }; }
   if (!bytes) return { error: "size_limit_exceeded" };
   if (!verifyMime(mime, bytes)) return { error: "content_type_mismatch" };
-  if (mime === "text/plain") return { mime, text: new TextDecoder("utf-8", { fatal: true }).decode(bytes), bytes: bytes.byteLength };
+  if (textual(mime)) return { mime, text: new TextDecoder("utf-8", { fatal: true }).decode(bytes), bytes: bytes.byteLength };
   return { mime, data_base64: encodeBase64(bytes), bytes: bytes.byteLength };
 }
 
@@ -176,22 +185,42 @@ export async function discordGetAttachments(args = {}, env = {}, api) {
       if (count >= MAX_ATTACHMENTS) { truncated = true; break; }
       count += 1;
       let item = statusItem(message, attachment, "metadata_only", undefined, secret);
+      if (args.include_links) {
+        try { item.url = validateCdnUrl(attachment.url).href; } catch { item.link_status='rejected'; }
+      }
+      item.delivery = 'metadata';
       if (args.metadata_only === true) { items.push(item); continue; }
       const advertisedMime = normalizeMime(attachment.content_type);
+      const limit = Math.min(args.max_file_bytes ?? MAX_BINARY_BYTES, textual(advertisedMime) ? MAX_TEXT_BYTES : MAX_BINARY_BYTES);
+      if (advertisedMime.startsWith('video/')) { items.push({...item,reason:'request_link_or_open_citation'}); continue; }
       if (!Number.isFinite(Number(attachment.size)) || Number(attachment.size) < 0) {
         item = { ...item, status: "skipped", reason: "invalid_size_metadata" };
-      } else if (Number(attachment.size) > (advertisedMime === "text/plain" ? MAX_TEXT_BYTES : MAX_BINARY_BYTES)) {
+      } else if (Number(attachment.size) > limit) {
         item = { ...item, status: "too_large", reason: "attachment_size_limit" };
       } else {
         let downloaded;
-        try { downloaded = await downloadAttachment(attachment); }
+        try { downloaded = await downloadAttachment(attachment,limit); }
         catch (error) {
           const reason = error?.message === "Attachment URL is outside the Discord CDN allowlist" ? "cdn_host_rejected" : "invalid_attachment_url";
           downloaded = { error: reason };
         }
+        if (downloaded.error === 'expired_or_denied') {
+          const [fresh] = await api(`/channels/${channelId}/messages`, env, {around:message.id,limit:1});
+          const update = fresh?.id === message.id && fresh.channel_id === channelId && (fresh.guild_id ?? guildId) === guildId
+            && fresh.attachments?.find(x => x.id === attachment.id);
+          if (update && update.url !== attachment.url) {
+            try {
+              downloaded = await downloadAttachment(update,limit);
+              if (args.include_links) item.url = validateCdnUrl(update.url).href;
+              item.refreshed = true;
+            } catch { downloaded = {error:'refresh_failed'}; }
+          }
+        }
         if (downloaded.error) item = { ...item, status: downloaded.error === "size_limit_exceeded" ? "too_large" : "skipped", reason: downloaded.error };
         else {
           item = { ...item, status: "included", content_type: downloaded.mime, size: downloaded.bytes, ...(downloaded.text !== undefined ? { text: redactKnownSecret(downloaded.text, secret) } : { data_base64: downloaded.data_base64 }) };
+          item.delivery = downloaded.text !== undefined ? 'text' : downloaded.mime.startsWith('image/') ? 'image' : downloaded.mime.startsWith('audio/') ? 'audio' : 'resource';
+          if (args.parse && item.delivery === 'resource') item.extraction = await extractDocument(item.data_base64, downloaded.mime);
         }
       }
       const candidate = { guild_id: guildId, channel_id: channelId, messages: ids, attachments: [...items, item], returned: items.length + 1, truncated };

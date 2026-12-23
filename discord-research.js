@@ -50,18 +50,7 @@ function firstMessage(group) {
 }
 
 function researchMessage(message, guildId, ctx) {
-  return {
-    id: String(message.id),
-    guild_id: String(message.guild_id ?? guildId),
-    channel_id: String(message.channel_id ?? ''),
-    author: message.author ? {
-      id: message.author.id == null ? null : String(message.author.id),
-      username: message.author.global_name || message.author.username || null,
-    } : null,
-    content: ctx.safeText(typeof message.content === 'string' ? message.content : ''),
-    timestamp: message.timestamp ?? null,
-    message_url: message.channel_id ? `https://discord.com/channels/${guildId}/${message.channel_id}/${message.id}` : null,
-  };
+  return ctx.normalizeMessage(message, guildId);
 }
 
 function withinBounds(message, after, before) {
@@ -83,7 +72,7 @@ function safeError(error, ctx) {
  * Bounded, read-only multi-keyword Discord guild search.
  * Each upstream page is at most 25 results and page requests are capped by max_pages.
  */
-export async function discordSearchBatch(args = {}, ctx) {
+export async function discordSearchBatch(args = {}, ctx, initialOffset = 0) {
   if (!ctx) throw new Error('Discord research context is required');
   const guildId = ctx.validateId(args.guild_id, 'guild_id');
   const keywords = cleanKeywords(args.keywords);
@@ -94,7 +83,7 @@ export async function discordSearchBatch(args = {}, ctx) {
   const bounds = dateBounds(args, ctx);
   const pageSize = Math.min(PAGE_SIZE, resultLimit);
 
-  const states = keywords.map(keyword => ({ keyword, offset: 0, done: false, failed: false, api_total_results: null }));
+  const states = keywords.map(keyword => ({ keyword, offset: initialOffset, done: false, failed: false, api_total_results: null }));
   const byId = new Map();
   const pageErrors = [];
   let pagesAttempted = 0;
