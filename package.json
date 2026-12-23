@@ -1,0 +1,9 @@
+{
+  "name": "discord-research-v94",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {"node": ">=22.14"},
+  "scripts": {"start": "node server.js", "test": "node --test"}
+}
